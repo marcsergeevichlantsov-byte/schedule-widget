@@ -1153,10 +1153,10 @@ jobs:
               }
           }
           KT
-                - name: Kotlin — Activity и виджет
+          
+      - name: Kotlin — экраны и виджет
         run: |
           D=app/src/main/java/com/schedulewidget/app
-
           cat > $D/OcrEngine.kt <<'KT'
           package com.schedulewidget.app
 
