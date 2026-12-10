@@ -1,0 +1,776 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Android SDK 34
+        run: |
+          SDKMGR=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager | head -1)
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+
+      - name: Файлы Gradle
+        run: |
+          mkdir -p app/src/main/java/com/schedulewidget/app
+          mkdir -p app/src/main/res/layout app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ScheduleWidget"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3072m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.schedulewidget.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.schedulewidget.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.ScheduleWidget">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".ScheduleWidgetProvider" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/schedule_widget_info" />
+                  </receiver>
+                  <service
+                      android:name=".ScheduleWidgetService"
+                      android:permission="android.permission.BIND_REMOTEVIEWS"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+      - name: Файлы Kotlin
+        run: |
+          D=app/src/main/java/com/schedulewidget/app
+
+          cat > $D/ScheduleItem.kt <<'KT'
+          package com.schedulewidget.app
+
+          data class ScheduleItem(
+              val dayOfWeek: Int,
+              val time: String = "",
+              val subject: String,
+              val room: String = "",
+              val order: Int = 0
+          )
+          KT
+
+          cat > $D/DayNames.kt <<'KT'
+          package com.schedulewidget.app
+
+          import java.util.Calendar
+
+          object DayNames {
+              private val map: Map<String, Int> = mapOf(
+                  "понедельник" to Calendar.MONDAY, "пн" to Calendar.MONDAY,
+                  "monday" to Calendar.MONDAY, "mon" to Calendar.MONDAY,
+                  "вторник" to Calendar.TUESDAY, "вт" to Calendar.TUESDAY,
+                  "tuesday" to Calendar.TUESDAY, "tue" to Calendar.TUESDAY,
+                  "среда" to Calendar.WEDNESDAY, "ср" to Calendar.WEDNESDAY,
+                  "wednesday" to Calendar.WEDNESDAY, "wed" to Calendar.WEDNESDAY,
+                  "четверг" to Calendar.THURSDAY, "чт" to Calendar.THURSDAY,
+                  "thursday" to Calendar.THURSDAY, "thu" to Calendar.THURSDAY,
+                  "пятница" to Calendar.FRIDAY, "пт" to Calendar.FRIDAY,
+                  "friday" to Calendar.FRIDAY, "fri" to Calendar.FRIDAY,
+                  "суббота" to Calendar.SATURDAY, "сб" to Calendar.SATURDAY,
+                  "saturday" to Calendar.SATURDAY, "sat" to Calendar.SATURDAY,
+                  "воскресенье" to Calendar.SUNDAY, "вс" to Calendar.SUNDAY,
+                  "sunday" to Calendar.SUNDAY, "sun" to Calendar.SUNDAY
+              )
+
+              fun matchDay(raw: String): Int? {
+                  val cleaned = raw.trim().trim(':', '.', ',').lowercase()
+                  if (cleaned.isEmpty() || cleaned.length > 15) return null
+                  return map[cleaned]
+              }
+          }
+          KT
+
+          cat > $D/ThemeManager.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.content.Context
+          import android.graphics.Color
+
+          enum class WidgetTheme(
+              val displayName: String,
+              val background: Int,
+              val textPrimary: Int,
+              val textSecondary: Int
+          ) {
+              LIGHT("Светлая", Color.parseColor("#FFFFFF"), Color.parseColor("#1A1A1A"), Color.parseColor("#555555")),
+              DARK("Тёмная", Color.parseColor("#1E1E1E"), Color.parseColor("#FFFFFF"), Color.parseColor("#BBBBBB")),
+              BLUE("Синяя", Color.parseColor("#0D47A1"), Color.parseColor("#FFFFFF"), Color.parseColor("#CFE3FF")),
+              GREEN("Зелёная", Color.parseColor("#1B5E20"), Color.parseColor("#FFFFFF"), Color.parseColor("#D6F5D6")),
+              PASTEL("Пастель", Color.parseColor("#FFF3E0"), Color.parseColor("#4E342E"), Color.parseColor("#8D6E63")),
+              GLASS("Полупрозрачная", Color.parseColor("#80000000"), Color.parseColor("#FFFFFF"), Color.parseColor("#DDDDDD"));
+
+              companion object {
+                  fun fromName(name: String?): WidgetTheme = values().firstOrNull { it.name == name } ?: LIGHT
+              }
+          }
+
+          object ThemeManager {
+              private const val PREFS = "schedule_widget_prefs"
+              private const val KEY_THEME = "widget_theme"
+
+              fun getTheme(context: Context): WidgetTheme {
+                  val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return WidgetTheme.fromName(prefs.getString(KEY_THEME, WidgetTheme.LIGHT.name))
+              }
+
+              fun setTheme(context: Context, theme: WidgetTheme) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .edit().putString(KEY_THEME, theme.name).apply()
+              }
+          }
+          KT
+
+          cat > $D/ScheduleRepository.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+
+          object ScheduleRepository {
+              private const val FILE_NAME = "schedule.json"
+
+              fun save(context: Context, items: List<ScheduleItem>) {
+                  val arr = JSONArray()
+                  items.forEach { item ->
+                      val obj = JSONObject()
+                      obj.put("day", item.dayOfWeek)
+                      obj.put("time", item.time)
+                      obj.put("subject", item.subject)
+                      obj.put("room", item.room)
+                      obj.put("order", item.order)
+                      arr.put(obj)
+                  }
+                  File(context.filesDir, FILE_NAME).writeText(arr.toString())
+              }
+
+              fun load(context: Context): List<ScheduleItem> {
+                  val file = File(context.filesDir, FILE_NAME)
+                  if (!file.exists()) return emptyList()
+                  val arr = JSONArray(file.readText())
+                  val result = mutableListOf<ScheduleItem>()
+                  for (i in 0 until arr.length()) {
+                      val obj = arr.getJSONObject(i)
+                      result.add(
+                          ScheduleItem(
+                              dayOfWeek = obj.getInt("day"),
+                              time = obj.optString("time", ""),
+                              subject = obj.optString("subject", ""),
+                              room = obj.optString("room", ""),
+                              order = obj.optInt("order", 0)
+                          )
+                      )
+                  }
+                  return result
+              }
+
+              fun loadForDay(context: Context, dayOfWeek: Int): List<ScheduleItem> =
+                  load(context)
+                      .filter { it.dayOfWeek == dayOfWeek }
+                      .sortedWith(compareBy({ it.time.isBlank() }, { it.time }, { it.order }))
+          }
+          KT
+
+          cat > $D/ScheduleTextHeuristicParser.kt <<'KT'
+          package com.schedulewidget.app
+
+          object ScheduleTextHeuristicParser {
+
+              private val timeRegex = Regex("""^(\d{1,2}[:.]\d{2})\s*[-–]?\s*(\d{1,2}[:.]\d{2})?\s*(.*)$""")
+
+              fun parseLines(lines: List<String>): List<ScheduleItem> {
+                  val result = mutableListOf<ScheduleItem>()
+                  var currentDay: Int? = null
+                  var order = 0
+                  for (raw in lines) {
+                      val line = raw.trim()
+                      if (line.isEmpty()) continue
+                      val day = DayNames.matchDay(line)
+                      if (day != null) {
+                          currentDay = day
+                          order = 0
+                          continue
+                      }
+                      val day2 = currentDay ?: continue
+                      val match = timeRegex.find(line)
+                      if (match != null) {
+                          val time = match.groupValues[1].replace('.', ':')
+                          val subject = match.groupValues[3].trim().ifEmpty { line }
+                          result.add(ScheduleItem(day2, time, subject, order = order))
+                      } else {
+                          result.add(ScheduleItem(day2, "", line, order = order))
+                      }
+                      order++
+                  }
+                  return result
+              }
+
+              fun parseTable(rows: List<List<String>>): List<ScheduleItem> {
+                  if (rows.isEmpty()) return emptyList()
+                  val header = rows.first()
+                  val dayColumns = header
+                      .mapIndexedNotNull { idx, cell -> DayNames.matchDay(cell)?.let { idx to it } }
+                      .toMap()
+                  return if (dayColumns.size >= 3) {
+                      parseDaysAsColumns(rows.drop(1), dayColumns)
+                  } else {
+                      parseLines(rows.map { it.joinToString(" ") })
+                  }
+              }
+
+              private fun parseDaysAsColumns(bodyRows: List<List<String>>, dayColumns: Map<Int, Int>): List<ScheduleItem> {
+                  val result = mutableListOf<ScheduleItem>()
+                  val timeColumnIndex = (0 until (bodyRows.firstOrNull()?.size ?: 0))
+                      .firstOrNull { idx -> idx !in dayColumns.keys }
+                  bodyRows.forEachIndexed { rowIdx, row ->
+                      val slotLabel = timeColumnIndex?.let { row.getOrNull(it)?.trim() }.orEmpty()
+                      dayColumns.forEach { (colIdx, day) ->
+                          val cell = row.getOrNull(colIdx)?.trim().orEmpty()
+                          if (cell.isNotEmpty()) {
+                              val match = timeRegex.find(slotLabel)
+                              val time = if (match != null) match.groupValues[1].replace('.', ':') else slotLabel
+                              result.add(ScheduleItem(day, time, cell, order = rowIdx))
+                          }
+                      }
+                  }
+                  return result
+              }
+          }
+          KT
+
+          cat > $D/PdfScheduleParser.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.content.Context
+          import android.net.Uri
+          import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+          import com.tom_roush.pdfbox.pdmodel.PDDocument
+          import com.tom_roush.pdfbox.text.PDFTextStripper
+
+          object PdfScheduleParser {
+              fun parse(context: Context, uri: Uri): List<ScheduleItem> {
+                  PDFBoxResourceLoader.init(context.applicationContext)
+                  context.contentResolver.openInputStream(uri).use { input ->
+                      requireNotNull(input) { "Не удалось открыть PDF" }
+                      PDDocument.load(input).use { document ->
+                          val text = PDFTextStripper().getText(document)
+                          return ScheduleTextHeuristicParser.parseLines(text.lines())
+                      }
+                  }
+              }
+          }
+          KT
+
+          cat > $D/XlsxScheduleParser.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.content.Context
+          import android.net.Uri
+          import android.util.Xml
+          import org.xmlpull.v1.XmlPullParser
+          import java.util.zip.ZipInputStream
+
+          object XlsxScheduleParser {
+
+              fun parse(context: Context, uri: Uri): List<ScheduleItem> {
+                  val sharedStrings = mutableListOf<String>()
+                  var sheetXml: String? = null
+
+                  context.contentResolver.openInputStream(uri).use { input ->
+                      requireNotNull(input) { "Не удалось открыть XLSX" }
+                      ZipInputStream(input).use { zip ->
+                          var entry = zip.nextEntry
+                          while (entry != null) {
+                              val name = entry.name
+                              if (name == "xl/sharedStrings.xml") {
+                                  sharedStrings.addAll(readSharedStrings(zip.readBytes().toString(Charsets.UTF_8)))
+                              } else if (name.startsWith("xl/worksheets/sheet") && sheetXml == null) {
+                                  sheetXml = zip.readBytes().toString(Charsets.UTF_8)
+                              }
+                              zip.closeEntry()
+                              entry = zip.nextEntry
+                          }
+                      }
+                  }
+
+                  val xml = sheetXml ?: throw IllegalStateException("В файле не найден лист с данными")
+                  return ScheduleTextHeuristicParser.parseTable(readRows(xml, sharedStrings))
+              }
+
+              private fun readSharedStrings(xml: String): List<String> {
+                  val result = mutableListOf<String>()
+                  val parser: XmlPullParser = Xml.newPullParser()
+                  parser.setInput(xml.reader())
+                  var event = parser.eventType
+                  val builder = StringBuilder()
+                  var inSi = false
+                  while (event != XmlPullParser.END_DOCUMENT) {
+                      when (event) {
+                          XmlPullParser.START_TAG -> if (parser.name == "si") { inSi = true; builder.clear() }
+                          XmlPullParser.TEXT -> if (inSi) builder.append(parser.text)
+                          XmlPullParser.END_TAG -> if (parser.name == "si") { result.add(builder.toString()); inSi = false }
+                      }
+                      event = parser.next()
+                  }
+                  return result
+              }
+
+              private fun readRows(xml: String, sharedStrings: List<String>): List<List<String>> {
+                  val rows = mutableListOf<MutableList<String>>()
+                  val parser: XmlPullParser = Xml.newPullParser()
+                  parser.setInput(xml.reader())
+                  var event = parser.eventType
+                  var currentRow: MutableList<String>? = null
+                  var currentCellType: String? = null
+                  var currentColIndex = -1
+                  var readingValue = false
+                  val valueBuilder = StringBuilder()
+
+                  while (event != XmlPullParser.END_DOCUMENT) {
+                      when (event) {
+                          XmlPullParser.START_TAG -> when (parser.name) {
+                              "row" -> currentRow = mutableListOf()
+                              "c" -> {
+                                  currentCellType = parser.getAttributeValue(null, "t")
+                                  currentColIndex = columnIndexFromRef(parser.getAttributeValue(null, "r"))
+                              }
+                              "v", "t" -> { readingValue = true; valueBuilder.clear() }
+                          }
+                          XmlPullParser.TEXT -> if (readingValue) valueBuilder.append(parser.text)
+                          XmlPullParser.END_TAG -> when (parser.name) {
+                              "v", "t" -> {
+                                  readingValue = false
+                                  val raw = valueBuilder.toString()
+                                  val value = if (currentCellType == "s") {
+                                      raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: ""
+                                  } else raw
+                                  val row = currentRow
+                                  if (row != null && currentColIndex >= 0) {
+                                      while (row.size <= currentColIndex) row.add("")
+                                      row[currentColIndex] = value
+                                  }
+                              }
+                              "row" -> currentRow?.let { rows.add(it) }
+                          }
+                      }
+                      event = parser.next()
+                  }
+                  return rows
+              }
+
+              private fun columnIndexFromRef(ref: String?): Int {
+                  if (ref.isNullOrEmpty()) return 0
+                  var idx = 0
+                  for (ch in ref) {
+                      if (ch.isLetter()) idx = idx * 26 + (ch.uppercaseChar() - 'A' + 1) else break
+                  }
+                  return idx - 1
+              }
+          }
+          KT
+
+          cat > $D/MainActivity.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import android.view.View
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import java.util.Calendar
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var listView: ListView
+              private lateinit var statusText: TextView
+
+              private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  uri?.let { importFile(it) }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  statusText = findViewById(R.id.statusText)
+                  listView = findViewById(R.id.scheduleList)
+
+                  findViewById<Button>(R.id.importButton).setOnClickListener {
+                      openDocument.launch(arrayOf("*/*"))
+                  }
+
+                  val themeSpinner = findViewById<Spinner>(R.id.themeSpinner)
+                  val themes = WidgetTheme.values()
+                  themeSpinner.adapter = ArrayAdapter(
+                      this, android.R.layout.simple_spinner_dropdown_item, themes.map { it.displayName }
+                  )
+                  themeSpinner.setSelection(themes.indexOf(ThemeManager.getTheme(this)))
+                  themeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          ThemeManager.setTheme(this@MainActivity, themes[position])
+                          ScheduleWidgetProvider.updateAll(this@MainActivity)
+                      }
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
+
+                  refreshList()
+              }
+
+              private fun fileName(uri: Uri): String {
+                  var name = ""
+                  contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                      if (c.moveToFirst()) name = c.getString(0) ?: ""
+                  }
+                  return name.lowercase()
+              }
+
+              private fun importFile(uri: Uri) {
+                  statusText.text = "Обработка файла…"
+                  Thread {
+                      try {
+                          val mime = contentResolver.getType(uri) ?: ""
+                          val name = fileName(uri)
+                          val items = when {
+                              mime.contains("pdf") || name.endsWith(".pdf") -> PdfScheduleParser.parse(this, uri)
+                              mime.contains("sheet") || name.endsWith(".xlsx") -> XlsxScheduleParser.parse(this, uri)
+                              else -> throw IllegalArgumentException("Выбери файл PDF или XLSX")
+                          }
+                          ScheduleRepository.save(this, items)
+                          runOnUiThread {
+                              statusText.text = "Готово: распознано " + items.size + " записей"
+                              refreshList()
+                              ScheduleWidgetProvider.updateAll(this)
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread { statusText.text = "Ошибка: " + e.message }
+                      }
+                  }.start()
+              }
+
+              private fun refreshList() {
+                  val today = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+                  val items = ScheduleRepository.loadForDay(this, today)
+                  val rows = items.map {
+                      val t = if (it.time.isBlank()) "—" else it.time
+                      val r = if (it.room.isBlank()) "" else " (" + it.room + ")"
+                      t + "  " + it.subject + r
+                  }
+                  listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, rows)
+              }
+          }
+          KT
+
+          cat > $D/ScheduleWidgetProvider.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.widget.RemoteViews
+
+          class ScheduleWidgetProvider : AppWidgetProvider() {
+
+              override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+                  appWidgetIds.forEach { id -> updateWidget(context, appWidgetManager, id) }
+              }
+
+              companion object {
+                  fun updateAll(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(ComponentName(context, ScheduleWidgetProvider::class.java))
+                      ids.forEach { id -> updateWidget(context, manager, id) }
+                      if (ids.isNotEmpty()) manager.notifyAppWidgetViewDataChanged(ids, R.id.widgetList)
+                  }
+
+                  fun updateWidget(context: Context, manager: AppWidgetManager, appWidgetId: Int) {
+                      val theme = ThemeManager.getTheme(context)
+                      val views = RemoteViews(context.packageName, R.layout.widget_schedule)
+                      views.setInt(R.id.widgetRoot, "setBackgroundColor", theme.background)
+                      views.setTextColor(R.id.widgetTitle, theme.textPrimary)
+                      views.setTextColor(R.id.widgetEmpty, theme.textSecondary)
+
+                      val serviceIntent = Intent(context, ScheduleWidgetService::class.java).apply {
+                          data = Uri.parse("schedulewidget://widget/" + appWidgetId)
+                      }
+                      views.setRemoteAdapter(R.id.widgetList, serviceIntent)
+                      views.setEmptyView(R.id.widgetList, R.id.widgetEmpty)
+                      manager.updateAppWidget(appWidgetId, views)
+                  }
+              }
+          }
+          KT
+
+          cat > $D/ScheduleWidgetService.kt <<'KT'
+          package com.schedulewidget.app
+
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+          import android.widget.RemoteViewsService
+          import java.util.Calendar
+
+          class ScheduleWidgetService : RemoteViewsService() {
+              override fun onGetViewFactory(intent: Intent): RemoteViewsFactory =
+                  ScheduleRemoteViewsFactory(applicationContext)
+          }
+
+          class ScheduleRemoteViewsFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
+
+              private var items: List<ScheduleItem> = emptyList()
+
+              override fun onCreate() {}
+
+              override fun onDataSetChanged() {
+                  val today = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+                  items = ScheduleRepository.loadForDay(context, today)
+              }
+
+              override fun onDestroy() {}
+              override fun getCount(): Int = items.size
+
+              override fun getViewAt(position: Int): RemoteViews {
+                  val item = items[position]
+                  val theme = ThemeManager.getTheme(context)
+                  val views = RemoteViews(context.packageName, R.layout.widget_schedule_item)
+                  val room = if (item.room.isBlank()) "" else " · " + item.room
+                  views.setTextViewText(R.id.itemTime, item.time)
+                  views.setTextViewText(R.id.itemSubject, item.subject + room)
+                  views.setTextColor(R.id.itemTime, theme.textSecondary)
+                  views.setTextColor(R.id.itemSubject, theme.textPrimary)
+                  return views
+              }
+
+              override fun getLoadingView(): RemoteViews? = null
+              override fun getViewTypeCount(): Int = 1
+              override fun getItemId(position: Int): Long = position.toLong()
+              override fun hasStableIds(): Boolean = true
+          }
+          KT
+
+      - name: Файлы разметки
+        run: |
+          R=app/src/main/res
+
+          cat > $R/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="16dp">
+              <Button
+                  android:id="@+id/importButton"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Импортировать PDF или XLSX" />
+              <TextView
+                  android:id="@+id/statusText"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:text="Файл расписания ещё не загружен" />
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="Тема виджета:" />
+              <Spinner
+                  android:id="@+id/themeSpinner"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content" />
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="Расписание на сегодня:" />
+              <ListView
+                  android:id="@+id/scheduleList"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1" />
+          </LinearLayout>
+          EOF
+
+          cat > $R/layout/widget_schedule.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widgetRoot"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="8dp">
+              <TextView
+                  android:id="@+id/widgetTitle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Расписание на сегодня"
+                  android:textStyle="bold"
+                  android:textSize="14sp"
+                  android:paddingBottom="4dp" />
+              <ListView
+                  android:id="@+id/widgetList"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:divider="@null"
+                  android:dividerHeight="4dp" />
+              <TextView
+                  android:id="@+id/widgetEmpty"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Нет уроков на сегодня"
+                  android:gravity="center"
+                  android:padding="16dp" />
+          </LinearLayout>
+          EOF
+
+          cat > $R/layout/widget_schedule_item.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:orientation="horizontal"
+              android:paddingTop="2dp"
+              android:paddingBottom="2dp">
+              <TextView
+                  android:id="@+id/itemTime"
+                  android:layout_width="56dp"
+                  android:layout_height="wrap_content"
+                  android:textSize="13sp"
+                  android:textStyle="bold" />
+              <TextView
+                  android:id="@+id/itemSubject"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:textSize="13sp"
+                  android:paddingStart="8dp" />
+          </LinearLayout>
+          EOF
+
+          cat > $R/xml/schedule_widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp"
+              android:minHeight="110dp"
+              android:targetCellWidth="3"
+              android:targetCellHeight="3"
+              android:updatePeriodMillis="3600000"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:initialLayout="@layout/widget_schedule" />
+          EOF
+
+          cat > $R/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Расписание</string>
+          </resources>
+          EOF
+
+          cat > $R/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.ScheduleWidget" parent="Theme.Material3.DayNight.NoActionBar" />
+          </resources>
+          EOF
+
+      - name: Сборка APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Публикация в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Расписание сборка ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
