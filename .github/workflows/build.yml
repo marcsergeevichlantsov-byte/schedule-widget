@@ -1,8 +1,5 @@
-name: Build APK — Расписание
+name: Build APK
 on: [push, workflow_dispatch]
-concurrency:
-  group: build-apk
-  cancel-in-progress: true
 
 jobs:
   build:
@@ -16,52 +13,64 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Android SDK
+      - uses: android-actions/setup-android@v3
+
+      - name: SDK packages
         run: |
-          SDKM=$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Ключ подписи (кэш)
+      - name: Ключ подписи (кэш, чтобы обновления ставились поверх)
         uses: actions/cache@v4
         with:
-          path: signing/keystore.jks
-          key: raspisanie-keystore-v1
+          path: ~/.android/debug.keystore
+          key: raspisanie-debug-keystore-v1
 
       - name: Генерация проекта
         run: bash setup.sh
 
-      - name: Проверки JS и JSON
+      - name: Проверки JS / JSON / XML
         run: |
+          bash -n setup.sh
           node --check app/src/main/assets/app.js
-          python3 -m json.tool app/src/main/assets/seed.json > /dev/null
-          echo "JS и JSON — без ошибок"
+          python3 - <<'PY'
+          import json, glob, xml.etree.ElementTree as ET
+          json.load(open('app/src/main/assets/seed.json', encoding='utf-8'))
+          n = 0
+          for f in glob.glob('app/src/main/**/*.xml', recursive=True):
+              ET.parse(f); n += 1
+          print('OK: JSON + %d XML + JS' % n)
+          PY
 
       - name: Сборка APK
         run: |
           set -o pipefail
-          gradle --no-daemon --stacktrace -PciVersionCode=${{ github.run_number }} assembleRelease 2>&1 | tee build.log
+          gradle --no-daemon --stacktrace assembleDebug 2>&1 | tee build.log
           code=$?
           if [ $code -ne 0 ]; then
             {
               echo "### ❌ Причина падения"
               echo '```'
-              grep -A 60 "What went wrong" build.log || true
-              echo '--- последние строки ---'
-              tail -n 80 build.log
+              sed -n '/What went wrong/,/^\* Try/p' build.log | head -n 60
+              echo '--- Caused by ---'
+              grep -n "Caused by:" build.log | head -n 15
+              echo '--- error lines ---'
+              grep -n -i "error:" build.log | head -n 25
+              echo '--- tail ---'
+              tail -n 50 build.log
               echo '```'
-            } >> $GITHUB_STEP_SUMMARY
+            } >> "$GITHUB_STEP_SUMMARY"
             exit $code
           fi
 
       - name: Упаковка
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk out/Raspisanie.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out/Raspisanie.apk
 
       - uses: actions/upload-artifact@v4
         with:
