@@ -41,12 +41,9 @@ jobs:
           mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-anydpi app/src/main/res/mipmap-anydpi-v26
           mkdir -p signing
 
-          cat > settings.gradle <<'EOF_SETTINGS'
+                    cat > settings.gradle <<'EOF_SETTINGS'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-            repositories { google(); mavenCentral() }
-          }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           rootProject.name = "Raspisanie"
           include ':app'
           EOF_SETTINGS
@@ -61,8 +58,14 @@ jobs:
           android.nonTransitiveRClass=true
           EOF_PROPS
 
-          cat > app/build.gradle <<'EOF_APPGRADLE'
+                    cat > app/build.gradle <<'EOF_APPGRADLE'
           plugins { id 'com.android.application' }
+          def vc = 1
+          try {
+            def raw = project.findProperty('ciVersionCode')
+            if (raw != null) vc = Integer.parseInt(String.valueOf(raw).trim())
+          } catch (Exception ignored) {}
+          def ksFile = rootProject.file('signing/keystore.jks')
           android {
             namespace 'ru.raspisanie.app'
             compileSdk 34
@@ -70,20 +73,23 @@ jobs:
               applicationId "ru.raspisanie.app"
               minSdk 24
               targetSdk 34
-              versionCode (project.findProperty('ciVersionCode') ?: '1').toInteger()
+              versionCode vc
               versionName "1.0"
               ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
             }
             signingConfigs {
               release {
-                storeFile rootProject.file('signing/keystore.jks')
+                storeFile ksFile
                 storePassword 'raspisanie'
                 keyAlias 'raspisanie'
                 keyPassword 'raspisanie'
               }
             }
             buildTypes {
-              release { minifyEnabled false; signingConfig signingConfigs.release }
+              release {
+                minifyEnabled false
+                signingConfig signingConfigs.release
+              }
             }
             compileOptions {
               sourceCompatibility JavaVersion.VERSION_17
@@ -2844,8 +2850,22 @@ jobs:
           python3 -m json.tool app/src/main/assets/seed.json > /dev/null
           echo "JS и JSON — без ошибок"
 
-      - name: Сборка APK
-        run: gradle --no-daemon -PciVersionCode=${{ github.run_number }} assembleRelease
+            - name: Сборка APK
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace -PciVersionCode=${{ github.run_number }} assembleRelease 2>&1 | tee build.log
+          code=$?
+          if [ $code -ne 0 ]; then
+            {
+              echo "### ❌ Причина падения"
+              echo '```'
+              grep -A 40 "What went wrong" build.log | head -n 120 || true
+              echo '--- последние строки ---'
+              tail -n 60 build.log
+              echo '```'
+            } >> $GITHUB_STEP_SUMMARY
+            exit $code
+          fi
 
       - name: Упаковка
         run: |
